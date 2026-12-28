@@ -19,7 +19,7 @@ use crate::{
         DialectScanEvent, ScannerContext,
         util::{
             checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
-            find_earliest_token, partial_suffix_overlap_any,
+            find_earliest_token, partial_suffix_overlap_any, push_prefix_bounded,
         },
     },
     schema::{ParameterTypeHint, coerce_text_argument},
@@ -31,7 +31,6 @@ impl DeepSeekScanner {
         envelope: DsmlEnvelope,
         is_final: bool,
         ctx: &mut ScannerContext,
-        events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
         let ws_len = self.buf.len().saturating_sub(self.buf.trim_start().len());
         if ws_len > 0 {
@@ -40,6 +39,7 @@ impl DeepSeekScanner {
         if self.buf.is_empty() {
             return Ok(false);
         }
+        ctx.record_scanned(self.buf.len());
         let closers = envelope.close_tokens();
         for closer in closers {
             if self.buf.starts_with(closer) {
@@ -48,52 +48,23 @@ impl DeepSeekScanner {
                 return Ok(true);
             }
         }
-        if self.buf.starts_with(DSML_INVOKE_OPEN_FW) || self.buf.starts_with(DSML_INVOKE_OPEN_ASCII)
-        {
-            let Some(gt_pos) = self.buf.find('>') else {
-                ensure_buffer_within(
-                    self.buf.len(),
-                    ctx.max_header_bytes(),
-                    DialectKind::DeepSeek,
-                    "header",
-                )?;
-                if is_final {
-                    return Err(DialectError::UnterminatedHeader {
-                        dialect: DialectKind::DeepSeek,
-                        detail: "unterminated DSML invoke opening tag",
-                    });
-                }
-                return Ok(false);
-            };
-            let tag_len = gt_pos
-                .checked_add(1)
-                .ok_or(DialectError::ArithmeticOverflow {
-                    context: "dsml_invoke_tag",
-                })?;
+        let invoke_prefix_len = if self.buf.starts_with(DSML_INVOKE_OPEN_FW) {
+            Some(DSML_INVOKE_OPEN_FW.len())
+        } else if self.buf.starts_with(DSML_INVOKE_OPEN_ASCII) {
+            Some(DSML_INVOKE_OPEN_ASCII.len())
+        } else {
+            None
+        };
+        if let Some(prefix_len) = invoke_prefix_len {
             ensure_buffer_within(
-                tag_len,
+                prefix_len,
                 ctx.max_header_bytes(),
                 DialectKind::DeepSeek,
                 "header",
             )?;
-            let raw_tag = drain_prefix(&mut self.buf, tag_len);
-            let parsed = parse_dsml_open_tag(&raw_tag, "invoke")?;
-            let tool_name = ctx.validate_tool_name(&parsed.name)?;
-            let logical_call_id = ctx.allocate_call_id()?;
-            events.push(DialectScanEvent::ToolCallStarted {
-                logical_call_id,
-                provider_call_id: None,
-                tool_name: tool_name.clone(),
-            });
-            self.state = DeepSeekState::DsmlInvoke {
-                invoke: OpenDsmlInvoke {
-                    envelope,
-                    logical_call_id,
-                    tool_name,
-                    arguments: Map::new(),
-                    raw_block: raw_tag,
-                },
-            };
+            let tag_buf = drain_prefix(&mut self.buf, prefix_len);
+            ctx.record_copied(tag_buf.len());
+            self.state = DeepSeekState::DsmlInvokeOpenTag { envelope, tag_buf };
             return Ok(true);
         }
 
@@ -118,6 +89,69 @@ impl DeepSeekScanner {
         })
     }
 
+    pub(super) fn consume_dsml_invoke_open_tag(
+        &mut self,
+        envelope: DsmlEnvelope,
+        mut tag_buf: String,
+        is_final: bool,
+        ctx: &mut ScannerContext,
+        events: &mut Vec<DialectScanEvent>,
+    ) -> Result<bool, DialectError> {
+        ctx.record_scanned(self.buf.len());
+        if let Some(gt_pos) = self.buf.find('>') {
+            let take_len = gt_pos
+                .checked_add(1)
+                .ok_or(DialectError::ArithmeticOverflow {
+                    context: "dsml_invoke_tag",
+                })?;
+            push_prefix_bounded(
+                &mut self.buf,
+                take_len,
+                &mut tag_buf,
+                ctx.max_header_bytes(),
+                DialectKind::DeepSeek,
+                "header",
+                ctx,
+            )?;
+            let parsed = parse_dsml_open_tag(&tag_buf, "invoke")?;
+            let tool_name = ctx.validate_tool_name(&parsed.name)?;
+            let logical_call_id = ctx.allocate_call_id()?;
+            events.push(DialectScanEvent::ToolCallStarted {
+                logical_call_id,
+                provider_call_id: None,
+                tool_name: tool_name.clone(),
+            });
+            self.state = DeepSeekState::DsmlInvoke {
+                invoke: OpenDsmlInvoke {
+                    envelope,
+                    logical_call_id,
+                    tool_name,
+                    arguments: Map::new(),
+                    raw_block: tag_buf,
+                },
+            };
+            return Ok(true);
+        }
+        let take_len = self.buf.len();
+        push_prefix_bounded(
+            &mut self.buf,
+            take_len,
+            &mut tag_buf,
+            ctx.max_header_bytes(),
+            DialectKind::DeepSeek,
+            "header",
+            ctx,
+        )?;
+        if is_final {
+            return Err(DialectError::UnterminatedHeader {
+                dialect: DialectKind::DeepSeek,
+                detail: "unterminated DSML invoke opening tag",
+            });
+        }
+        self.state = DeepSeekState::DsmlInvokeOpenTag { envelope, tag_buf };
+        Ok(false)
+    }
+
     pub(super) fn consume_dsml_invoke(
         &mut self,
         mut invoke: OpenDsmlInvoke,
@@ -139,6 +173,7 @@ impl DeepSeekScanner {
         if self.buf.is_empty() {
             return Ok(DsmlInvokeStep::NeedMore(invoke));
         }
+        ctx.record_scanned(self.buf.len());
 
         for closer in [DSML_INVOKE_CLOSE_FW, DSML_INVOKE_CLOSE_ASCII] {
             if self.buf.starts_with(closer) {
@@ -150,6 +185,7 @@ impl DeepSeekScanner {
                     DialectKind::DeepSeek,
                     "tool_body",
                 )?;
+                ctx.record_copied(closer.len());
                 let envelope = invoke.envelope;
                 let spec = ToolCallSpec {
                     logical_call_id: invoke.logical_call_id,
@@ -165,73 +201,23 @@ impl DeepSeekScanner {
             }
         }
 
-        if self.buf.starts_with(DSML_PARAM_OPEN_FW) || self.buf.starts_with(DSML_PARAM_OPEN_ASCII) {
-            let Some(gt_pos) = self.buf.find('>') else {
-                ensure_buffer_within(
-                    self.buf.len(),
-                    ctx.max_header_bytes(),
-                    DialectKind::DeepSeek,
-                    "header",
-                )?;
-                if is_final {
-                    return Err(DialectError::UnterminatedHeader {
-                        dialect: DialectKind::DeepSeek,
-                        detail: "unterminated DSML parameter opening tag",
-                    });
-                }
-                return Ok(DsmlInvokeStep::NeedMore(invoke));
-            };
-            let tag_len = gt_pos
-                .checked_add(1)
-                .ok_or(DialectError::ArithmeticOverflow {
-                    context: "dsml_param_tag",
-                })?;
+        let param_prefix_len = if self.buf.starts_with(DSML_PARAM_OPEN_FW) {
+            Some(DSML_PARAM_OPEN_FW.len())
+        } else if self.buf.starts_with(DSML_PARAM_OPEN_ASCII) {
+            Some(DSML_PARAM_OPEN_ASCII.len())
+        } else {
+            None
+        };
+        if let Some(prefix_len) = param_prefix_len {
             ensure_buffer_within(
-                tag_len,
+                prefix_len,
                 ctx.max_header_bytes(),
                 DialectKind::DeepSeek,
                 "header",
             )?;
-            let raw_tag = drain_prefix(&mut self.buf, tag_len);
-            let parsed = parse_dsml_open_tag(&raw_tag, "parameter")?;
-            if invoke.arguments.contains_key(&parsed.name) {
-                return Err(DialectError::AmbiguousToolCall {
-                    dialect: DialectKind::DeepSeek,
-                    detail: format!(
-                        "duplicate DSML parameter `{}` in `{}`",
-                        parsed.name, invoke.tool_name
-                    ),
-                });
-            }
-            let next_count =
-                invoke
-                    .arguments
-                    .len()
-                    .checked_add(1)
-                    .ok_or(DialectError::ArithmeticOverflow {
-                        context: "dsml_param_count",
-                    })?;
-            if next_count > ctx.max_args_per_call() {
-                return Err(DialectError::ArgumentLimitExceeded {
-                    dialect: DialectKind::DeepSeek,
-                    tool_name: invoke.tool_name,
-                    limit: ctx.max_args_per_call(),
-                    actual: next_count,
-                });
-            }
-            checked_push_bounded(
-                &mut invoke.raw_block,
-                &raw_tag,
-                ctx.max_tool_body_bytes(),
-                DialectKind::DeepSeek,
-                "tool_body",
-            )?;
-            self.state = DeepSeekState::DsmlParam(OpenDsmlParam {
-                invoke,
-                param_name: parsed.name,
-                string_attr: parsed.string_attr,
-                param_buf: String::new(),
-            });
+            let tag_buf = drain_prefix(&mut self.buf, prefix_len);
+            ctx.record_copied(tag_buf.len());
+            self.state = DeepSeekState::DsmlParamOpenTag { invoke, tag_buf };
             return Ok(DsmlInvokeStep::Transitioned);
         }
 
@@ -260,13 +246,99 @@ impl DeepSeekScanner {
         })
     }
 
+    pub(super) fn consume_dsml_param_open_tag(
+        &mut self,
+        mut invoke: OpenDsmlInvoke,
+        mut tag_buf: String,
+        is_final: bool,
+        ctx: &mut ScannerContext,
+    ) -> Result<bool, DialectError> {
+        ctx.record_scanned(self.buf.len());
+        if let Some(gt_pos) = self.buf.find('>') {
+            let take_len = gt_pos
+                .checked_add(1)
+                .ok_or(DialectError::ArithmeticOverflow {
+                    context: "dsml_param_tag",
+                })?;
+            push_prefix_bounded(
+                &mut self.buf,
+                take_len,
+                &mut tag_buf,
+                ctx.max_header_bytes(),
+                DialectKind::DeepSeek,
+                "header",
+                ctx,
+            )?;
+            let parsed = parse_dsml_open_tag(&tag_buf, "parameter")?;
+            if invoke.arguments.contains_key(&parsed.name) {
+                return Err(DialectError::AmbiguousToolCall {
+                    dialect: DialectKind::DeepSeek,
+                    detail: format!(
+                        "duplicate DSML parameter `{}` in `{}`",
+                        parsed.name, invoke.tool_name
+                    ),
+                });
+            }
+            let next_count =
+                invoke
+                    .arguments
+                    .len()
+                    .checked_add(1)
+                    .ok_or(DialectError::ArithmeticOverflow {
+                        context: "dsml_param_count",
+                    })?;
+            if next_count > ctx.max_args_per_call() {
+                return Err(DialectError::ArgumentLimitExceeded {
+                    dialect: DialectKind::DeepSeek,
+                    tool_name: invoke.tool_name,
+                    limit: ctx.max_args_per_call(),
+                    actual: next_count,
+                });
+            }
+            checked_push_bounded(
+                &mut invoke.raw_block,
+                &tag_buf,
+                ctx.max_tool_body_bytes(),
+                DialectKind::DeepSeek,
+                "tool_body",
+            )?;
+            ctx.record_copied(tag_buf.len());
+            self.state = DeepSeekState::DsmlParam(OpenDsmlParam {
+                invoke,
+                param_name: parsed.name,
+                string_attr: parsed.string_attr,
+                param_buf: String::new(),
+            });
+            return Ok(true);
+        }
+        let take_len = self.buf.len();
+        push_prefix_bounded(
+            &mut self.buf,
+            take_len,
+            &mut tag_buf,
+            ctx.max_header_bytes(),
+            DialectKind::DeepSeek,
+            "header",
+            ctx,
+        )?;
+        if is_final {
+            return Err(DialectError::UnterminatedHeader {
+                dialect: DialectKind::DeepSeek,
+                detail: "unterminated DSML parameter opening tag",
+            });
+        }
+        self.state = DeepSeekState::DsmlParamOpenTag { invoke, tag_buf };
+        Ok(false)
+    }
+
     pub(super) fn consume_dsml_param(
         &mut self,
         mut open: OpenDsmlParam,
         is_final: bool,
-        ctx: &ScannerContext,
+        ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
+        ctx.record_scanned(self.buf.len());
         if let Some((close_at, close_tok)) = find_earliest_token(&self.buf, DSML_PARAM_CLOSERS) {
             if close_at > 0 {
                 let piece = drain_prefix(&mut self.buf, close_at);
@@ -287,6 +359,7 @@ impl DeepSeekScanner {
                 DialectKind::DeepSeek,
                 "tool_body",
             )?;
+            ctx.record_copied(close_tok.len());
             let hint = match open.string_attr {
                 Some(true) => ParameterTypeHint::StringOnly,
                 Some(false) => ParameterTypeHint::StrictJson,
@@ -341,7 +414,7 @@ fn stream_dsml_param_chunk(
     param_name: &str,
     param_buf: &mut String,
     piece: &str,
-    ctx: &ScannerContext,
+    ctx: &mut ScannerContext,
     events: &mut Vec<DialectScanEvent>,
 ) -> Result<(), DialectError> {
     if piece.is_empty() {
@@ -361,6 +434,7 @@ fn stream_dsml_param_chunk(
         DialectKind::DeepSeek,
         "tool_body",
     )?;
+    ctx.record_copied(piece.len().saturating_mul(2));
     events.push(DialectScanEvent::ToolArgumentDelta {
         logical_call_id: invoke.logical_call_id,
         tool_name: invoke.tool_name.clone(),

@@ -16,7 +16,7 @@ use self::tokens::{
     DSML_PARAM_OPEN_FW, DSML_TOOL_CALLS_CLOSE_ASCII, DSML_TOOL_CALLS_CLOSE_FW,
     DSML_TOOL_CALLS_OPEN_ASCII, DSML_TOOL_CALLS_OPEN_FW, DsmlEnvelope, LEGACY_JSON_FENCE,
     LEGACY_TOOL_TYPE, MarkdownCodeTracker, OUTSIDE_LITERALS_NO_THINK, OUTSIDE_LITERALS_WITH_THINK,
-    THINK_CLOSE, THINK_OPEN, find_earliest_outside_token, find_native_args_terminator,
+    THINK_CLOSE, THINK_OPEN, find_earliest_outside_token, find_native_args_terminator_incremental,
     find_template_token, template_token_at_start, template_token_partial_len,
 };
 pub(crate) use self::tokens::{
@@ -29,9 +29,10 @@ use crate::{
     error::DialectError,
     scanner::{
         DialectScanEvent, ScannerContext,
+        incremental::IncrementalJsonDepthTracker,
         util::{
             checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
-            partial_suffix_overlap, partial_suffix_overlap_any,
+            partial_suffix_overlap, partial_suffix_overlap_any, push_prefix_bounded,
         },
     },
     schema::parse_strict_arguments_object,
@@ -62,6 +63,7 @@ struct OpenNativeArgs {
     tool_name: String,
     raw_prefix: String,
     args_buf: String,
+    json_tracker: IncrementalJsonDepthTracker,
 }
 
 #[derive(Debug)]
@@ -83,8 +85,16 @@ enum DeepSeekState {
     DsmlSection {
         envelope: DsmlEnvelope,
     },
+    DsmlInvokeOpenTag {
+        envelope: DsmlEnvelope,
+        tag_buf: String,
+    },
     DsmlInvoke {
         invoke: OpenDsmlInvoke,
+    },
+    DsmlParamOpenTag {
+        invoke: OpenDsmlInvoke,
+        tag_buf: String,
     },
     DsmlParam(OpenDsmlParam),
 }
@@ -132,7 +142,11 @@ impl DeepSeekScanner {
             DeepSeekState::NativeArgs(open) => {
                 open.raw_prefix.len().saturating_add(open.args_buf.len())
             }
+            DeepSeekState::DsmlInvokeOpenTag { tag_buf, .. } => tag_buf.len(),
             DeepSeekState::DsmlInvoke { invoke } => invoke.raw_block.len(),
+            DeepSeekState::DsmlParamOpenTag { invoke, tag_buf } => {
+                invoke.raw_block.len().saturating_add(tag_buf.len())
+            }
             DeepSeekState::DsmlParam(open) => open
                 .invoke
                 .raw_block
@@ -203,9 +217,17 @@ impl DeepSeekScanner {
                 dialect: DialectKind::DeepSeek,
                 detail: "missing DSML tool_calls/function_calls closing tag",
             }),
+            DeepSeekState::DsmlInvokeOpenTag { .. } => Err(DialectError::UnterminatedHeader {
+                dialect: DialectKind::DeepSeek,
+                detail: "unterminated DSML invoke opening tag",
+            }),
             DeepSeekState::DsmlInvoke { .. } => Err(DialectError::UnterminatedToolCall {
                 dialect: DialectKind::DeepSeek,
                 detail: "missing DSML </｜DSML｜invoke> closing tag",
+            }),
+            DeepSeekState::DsmlParamOpenTag { .. } => Err(DialectError::UnterminatedHeader {
+                dialect: DialectKind::DeepSeek,
+                detail: "unterminated DSML parameter opening tag",
             }),
             DeepSeekState::DsmlParam(_) => Err(DialectError::UnterminatedToolCall {
                 dialect: DialectKind::DeepSeek,
@@ -253,9 +275,9 @@ impl DeepSeekScanner {
                     raw_prefix,
                     header_buf,
                 } => {
-                    if !self
-                        .consume_native_header(in_section, raw_prefix, header_buf, ctx, events)?
-                    {
+                    if !self.consume_native_header(
+                        in_section, raw_prefix, header_buf, is_final, ctx, events,
+                    )? {
                         break;
                     }
                 }
@@ -264,20 +286,27 @@ impl DeepSeekScanner {
                     raw_prefix,
                     name_buf,
                 } => {
-                    if !self
-                        .consume_native_legacy_name(in_section, raw_prefix, name_buf, ctx, events)?
-                    {
+                    if !self.consume_native_legacy_name(
+                        in_section, raw_prefix, name_buf, is_final, ctx, events,
+                    )? {
                         break;
                     }
                 }
                 DeepSeekState::NativeArgs(open) => {
-                    if !self.consume_native_args(open, ctx, events)? {
+                    if !self.consume_native_args(open, is_final, ctx, events)? {
                         break;
                     }
                 }
                 DeepSeekState::DsmlSection { envelope } => {
-                    if !self.consume_dsml_section(envelope, is_final, ctx, events)? {
+                    if !self.consume_dsml_section(envelope, is_final, ctx)? {
                         self.state = DeepSeekState::DsmlSection { envelope };
+                        break;
+                    }
+                }
+                DeepSeekState::DsmlInvokeOpenTag { envelope, tag_buf } => {
+                    if !self
+                        .consume_dsml_invoke_open_tag(envelope, tag_buf, is_final, ctx, events)?
+                    {
                         break;
                     }
                 }
@@ -288,6 +317,11 @@ impl DeepSeekScanner {
                             self.state = DeepSeekState::DsmlInvoke { invoke: kept };
                             break;
                         }
+                    }
+                }
+                DeepSeekState::DsmlParamOpenTag { invoke, tag_buf } => {
+                    if !self.consume_dsml_param_open_tag(invoke, tag_buf, is_final, ctx)? {
+                        break;
                     }
                 }
                 DeepSeekState::DsmlParam(open) => {
@@ -303,9 +337,10 @@ impl DeepSeekScanner {
     fn consume_thinking(
         &mut self,
         is_final: bool,
-        ctx: &ScannerContext,
+        ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
+        ctx.record_scanned(self.buf.len());
         if let Some(close_at) = self.buf.find(THINK_CLOSE) {
             if close_at > 0 {
                 let thought = drain_prefix(&mut self.buf, close_at);
@@ -343,18 +378,32 @@ impl DeepSeekScanner {
         in_section: bool,
         mut raw_prefix: String,
         mut header_buf: String,
+        is_final: bool,
         ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
-        let incoming = std::mem::take(&mut self.buf);
-        let combined = format!("{header_buf}{incoming}");
-        let Some(sep) = find_template_token(&combined, &[DEEPSEEK_TOOL_SEPARATOR], 0) else {
-            checked_push_bounded(
+        ctx.record_scanned(self.buf.len());
+        let Some(sep) = find_template_token(&self.buf, &[DEEPSEEK_TOOL_SEPARATOR], 0) else {
+            let hold = if is_final {
+                0
+            } else {
+                template_token_partial_len(&self.buf)
+            };
+            let commit_len = self.buf.len().saturating_sub(hold);
+            push_prefix_bounded(
+                &mut self.buf,
+                commit_len,
                 &mut header_buf,
-                &incoming,
                 ctx.max_header_bytes(),
                 DialectKind::DeepSeek,
                 "header",
+                ctx,
+            )?;
+            ensure_buffer_within(
+                self.buf.len(),
+                ctx.max_lookahead_bytes(),
+                DialectKind::DeepSeek,
+                "lookahead",
             )?;
             self.state = DeepSeekState::NativeHeader {
                 in_section,
@@ -363,38 +412,32 @@ impl DeepSeekScanner {
             };
             return Ok(false);
         };
-        let raw_head = combined.get(..sep.index).unwrap_or_default();
-        ensure_buffer_within(
-            raw_head.len(),
+        push_prefix_bounded(
+            &mut self.buf,
+            sep.index,
+            &mut header_buf,
             ctx.max_header_bytes(),
             DialectKind::DeepSeek,
             "header",
+            ctx,
         )?;
-        let after_sep = sep
-            .index
-            .checked_add(sep.raw_len)
-            .and_then(|offset| combined.get(offset..))
-            .unwrap_or_default()
-            .to_owned();
-        let raw_sep = combined
-            .get(sep.index..sep.index.saturating_add(sep.raw_len))
-            .unwrap_or_default();
+        let raw_sep = drain_prefix(&mut self.buf, sep.raw_len);
         checked_push_bounded(
             &mut raw_prefix,
-            raw_head,
+            &header_buf,
             ctx.max_tool_body_bytes(),
             DialectKind::DeepSeek,
             "tool_body",
         )?;
         checked_push_bounded(
             &mut raw_prefix,
-            raw_sep,
+            &raw_sep,
             ctx.max_tool_body_bytes(),
             DialectKind::DeepSeek,
             "tool_body",
         )?;
-        self.buf = after_sep;
-        let head = raw_head.trim();
+        ctx.record_copied(header_buf.len().saturating_add(raw_sep.len()));
+        let head = header_buf.trim();
         if head == LEGACY_TOOL_TYPE {
             self.state = DeepSeekState::NativeLegacyName {
                 in_section,
@@ -416,6 +459,7 @@ impl DeepSeekScanner {
                 tool_name,
                 raw_prefix,
                 args_buf: String::new(),
+                json_tracker: IncrementalJsonDepthTracker::new(),
             });
         }
         Ok(true)
@@ -426,18 +470,32 @@ impl DeepSeekScanner {
         in_section: bool,
         mut raw_prefix: String,
         mut name_buf: String,
+        is_final: bool,
         ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
-        let incoming = std::mem::take(&mut self.buf);
-        let combined = format!("{name_buf}{incoming}");
-        let Some(fence_at) = combined.find(LEGACY_JSON_FENCE) else {
-            checked_push_bounded(
+        ctx.record_scanned(self.buf.len());
+        let Some(fence_at) = self.buf.find(LEGACY_JSON_FENCE) else {
+            let hold = if is_final {
+                0
+            } else {
+                partial_suffix_overlap(&self.buf, LEGACY_JSON_FENCE)
+            };
+            let commit_len = self.buf.len().saturating_sub(hold);
+            push_prefix_bounded(
+                &mut self.buf,
+                commit_len,
                 &mut name_buf,
-                &incoming,
                 ctx.max_header_bytes(),
                 DialectKind::DeepSeek,
                 "header",
+                ctx,
+            )?;
+            ensure_buffer_within(
+                self.buf.len(),
+                ctx.max_lookahead_bytes(),
+                DialectKind::DeepSeek,
+                "lookahead",
             )?;
             self.state = DeepSeekState::NativeLegacyName {
                 in_section,
@@ -446,39 +504,59 @@ impl DeepSeekScanner {
             };
             return Ok(false);
         };
-        let raw_name = combined.get(..fence_at).unwrap_or_default();
-        ensure_buffer_within(
-            raw_name.len(),
+        push_prefix_bounded(
+            &mut self.buf,
+            fence_at,
+            &mut name_buf,
             ctx.max_header_bytes(),
             DialectKind::DeepSeek,
             "header",
+            ctx,
         )?;
-        let tool_name = ctx.validate_tool_name(raw_name)?;
+        drop_prefix(&mut self.buf, LEGACY_JSON_FENCE.len());
+        let tool_name = ctx.validate_tool_name(&name_buf)?;
         let logical_call_id = ctx.allocate_call_id()?;
         events.push(DialectScanEvent::ToolCallStarted {
             logical_call_id,
             provider_call_id: None,
             tool_name: tool_name.clone(),
         });
-        let after_fence = fence_at
-            .checked_add(LEGACY_JSON_FENCE.len())
-            .and_then(|offset| combined.get(offset..))
-            .unwrap_or_default();
-        let stripped_after = after_fence
-            .strip_prefix("\r\n")
-            .or_else(|| after_fence.strip_prefix('\n'))
-            .unwrap_or(after_fence);
-        let consumed_prefix = combined
-            .get(..combined.len().saturating_sub(stripped_after.len()))
-            .unwrap_or_default();
+        let stripped_nl = if self.buf.starts_with("\r\n") {
+            drop_prefix(&mut self.buf, 2);
+            "\r\n"
+        } else if self.buf.starts_with('\n') {
+            drop_prefix(&mut self.buf, 1);
+            "\n"
+        } else {
+            ""
+        };
         checked_push_bounded(
             &mut raw_prefix,
-            consumed_prefix,
+            &name_buf,
             ctx.max_tool_body_bytes(),
             DialectKind::DeepSeek,
             "tool_body",
         )?;
-        stripped_after.clone_into(&mut self.buf);
+        checked_push_bounded(
+            &mut raw_prefix,
+            LEGACY_JSON_FENCE,
+            ctx.max_tool_body_bytes(),
+            DialectKind::DeepSeek,
+            "tool_body",
+        )?;
+        checked_push_bounded(
+            &mut raw_prefix,
+            stripped_nl,
+            ctx.max_tool_body_bytes(),
+            DialectKind::DeepSeek,
+            "tool_body",
+        )?;
+        ctx.record_copied(
+            name_buf
+                .len()
+                .saturating_add(LEGACY_JSON_FENCE.len())
+                .saturating_add(stripped_nl.len()),
+        );
         self.state = DeepSeekState::NativeArgs(OpenNativeArgs {
             in_section,
             legacy: true,
@@ -486,6 +564,7 @@ impl DeepSeekScanner {
             tool_name,
             raw_prefix,
             args_buf: String::new(),
+            json_tracker: IncrementalJsonDepthTracker::new(),
         });
         Ok(true)
     }
@@ -493,41 +572,61 @@ impl DeepSeekScanner {
     fn consume_native_args(
         &mut self,
         mut open: OpenNativeArgs,
+        is_final: bool,
         ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
-        let incoming = std::mem::take(&mut self.buf);
-        let combined = format!("{}{incoming}", open.args_buf);
-        let Some(end_match) = find_native_args_terminator(&combined, open.legacy) else {
-            checked_push_bounded(
+        ctx.record_scanned(self.buf.len());
+        let Some(end_match) =
+            find_native_args_terminator_incremental(&self.buf, open.legacy, open.json_tracker)
+        else {
+            let hold = if is_final {
+                0
+            } else {
+                template_token_partial_len(&self.buf)
+            };
+            let commit_len = self.buf.len().saturating_sub(hold);
+            let prev_len = open.args_buf.len();
+            push_prefix_bounded(
+                &mut self.buf,
+                commit_len,
                 &mut open.args_buf,
-                &incoming,
                 ctx.max_tool_body_bytes(),
                 DialectKind::DeepSeek,
                 "tool_body",
+                ctx,
+            )?;
+            if open.args_buf.len() > prev_len {
+                open.json_tracker.advance(
+                    open.args_buf.get(prev_len..).unwrap_or_default(),
+                    open.legacy,
+                );
+            }
+            ensure_buffer_within(
+                self.buf.len(),
+                ctx.max_lookahead_bytes(),
+                DialectKind::DeepSeek,
+                "lookahead",
             )?;
             self.state = DeepSeekState::NativeArgs(open);
             return Ok(false);
         };
-        let mut raw_args = combined.get(..end_match.index).unwrap_or_default();
-        ensure_buffer_within(
-            raw_args.len(),
+        push_prefix_bounded(
+            &mut self.buf,
+            end_match.index,
+            &mut open.args_buf,
             ctx.max_tool_body_bytes(),
             DialectKind::DeepSeek,
             "tool_body",
+            ctx,
         )?;
+        let raw_end = drain_prefix(&mut self.buf, end_match.raw_len);
+        let mut raw_args = open.args_buf.as_str();
         if open.legacy {
             if let Some(fence_pos) = raw_args.rfind(CODE_FENCE) {
                 raw_args = raw_args.get(..fence_pos).unwrap_or(raw_args);
             }
         }
-        let consumed_len = end_match.index.checked_add(end_match.raw_len).ok_or(
-            DialectError::ArithmeticOverflow {
-                context: "deepseek_native_args",
-            },
-        )?;
-        let after_close = combined.get(consumed_len..).unwrap_or_default().to_owned();
-        let consumed_slice = combined.get(..consumed_len).unwrap_or_default();
         let arguments = parse_strict_arguments_object(
             DialectKind::DeepSeek,
             &open.tool_name,
@@ -542,9 +641,9 @@ impl DeepSeekScanner {
             tool_name: open.tool_name,
             arguments_json: arguments,
         };
-        let raw_block = format!("{}{consumed_slice}", open.raw_prefix);
+        let raw_block = format!("{}{}{raw_end}", open.raw_prefix, open.args_buf);
+        ctx.record_copied(raw_block.len());
         ctx.record_completed_call(spec, raw_block, events);
-        self.buf = after_close;
         self.state = if open.in_section {
             DeepSeekState::NativeSection
         } else {
@@ -556,7 +655,7 @@ impl DeepSeekScanner {
     fn consume_outside(
         &mut self,
         is_final: bool,
-        ctx: &ScannerContext,
+        ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<bool, DialectError> {
         if self.strip_leading_ws {
@@ -570,6 +669,7 @@ impl DeepSeekScanner {
             self.strip_leading_ws = false;
         }
 
+        ctx.record_scanned(self.buf.len());
         if !self.buf.contains('<') {
             let text = std::mem::take(&mut self.buf);
             self.emit_text(&text, events);
@@ -681,7 +781,7 @@ impl DeepSeekScanner {
     fn consume_native_section(
         &mut self,
         is_final: bool,
-        ctx: &ScannerContext,
+        ctx: &mut ScannerContext,
     ) -> Result<bool, DialectError> {
         let ws_len = self.buf.len().saturating_sub(self.buf.trim_start().len());
         if ws_len > 0 {
@@ -690,6 +790,7 @@ impl DeepSeekScanner {
         if self.buf.is_empty() {
             return Ok(false);
         }
+        ctx.record_scanned(self.buf.len());
         if let Some(lead) = template_token_at_start(&self.buf) {
             let raw = drain_prefix(&mut self.buf, lead.raw_len);
             match lead.canonical {

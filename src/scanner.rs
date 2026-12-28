@@ -5,7 +5,10 @@ mod deepseek;
 mod glm;
 mod harmony;
 mod hermes;
+mod incremental;
 mod kimi;
+#[cfg(test)]
+mod linear_work_tests;
 mod qwen;
 mod util;
 
@@ -14,6 +17,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use oms_contracts::{LogicalCallId, ProviderCallId, ToolCallSpec, ToolDescriptor};
 use oms_provider_support::LogicalCallIdAllocator;
 
+#[cfg(test)]
+use self::incremental::ScanWorkStats;
 use self::{
     deepseek::DeepSeekScanner, glm::GlmScanner, harmony::HarmonyScanner, hermes::HermesScanner,
     kimi::KimiScanner, qwen::QwenScanner,
@@ -296,6 +301,8 @@ pub(super) struct ScannerContext {
     allocated_calls: usize,
     seen_native_ids: BTreeMap<String, LogicalCallId>,
     completed_calls: Vec<ToolCallSpec>,
+    #[cfg(test)]
+    work_stats: ScanWorkStats,
 }
 
 impl ScannerContext {
@@ -306,6 +313,33 @@ impl ScannerContext {
             allocated_calls: 0,
             seen_native_ids: BTreeMap::new(),
             completed_calls: Vec::new(),
+            #[cfg(test)]
+            work_stats: ScanWorkStats {
+                bytes_scanned: 0,
+                bytes_copied: 0,
+            },
+        }
+    }
+
+    pub(super) const fn record_scanned(&mut self, bytes: usize) {
+        #[cfg(test)]
+        {
+            self.work_stats.bytes_scanned = self.work_stats.bytes_scanned.saturating_add(bytes);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (self.dialect, bytes);
+        }
+    }
+
+    pub(super) const fn record_copied(&mut self, bytes: usize) {
+        #[cfg(test)]
+        {
+            self.work_stats.bytes_copied = self.work_stats.bytes_copied.saturating_add(bytes);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (self.dialect, bytes);
         }
     }
 
@@ -458,6 +492,7 @@ impl DialectMachine {
         ctx: &mut ScannerContext,
         events: &mut Vec<DialectScanEvent>,
     ) -> Result<(), DialectError> {
+        ctx.record_copied(chunk.len());
         match self {
             Self::Hermes(scanner) => scanner.feed(chunk, ctx, events),
             Self::DeepSeek(scanner) => scanner.feed(chunk, ctx, events),
@@ -555,6 +590,11 @@ impl DialectStreamScanner {
     /// Validated host-owned tool calls completed so far in this turn batch.
     pub fn completed_calls(&self) -> &[ToolCallSpec] {
         &self.ctx.completed_calls
+    }
+
+    #[cfg(test)]
+    const fn work_stats(&self) -> ScanWorkStats {
+        self.ctx.work_stats
     }
 
     /// Feed a UTF-8 text chunk and emit all provably classified streaming events.

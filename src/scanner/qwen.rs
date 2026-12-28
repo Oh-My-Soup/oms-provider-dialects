@@ -9,10 +9,10 @@ use crate::{
     error::DialectError,
     scanner::{
         DialectScanEvent, ScannerContext,
+        incremental::{JsonCloseTagScanner, JsonToolNameProbe, ScanStep},
         util::{
-            checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
-            find_earliest_token, find_json_safe_close_tag, parse_complete_json_tool_name,
-            partial_suffix_overlap, partial_suffix_overlap_any,
+            drain_prefix, drop_prefix, ensure_buffer_within, find_earliest_token,
+            partial_suffix_overlap, partial_suffix_overlap_any, push_prefix_bounded,
         },
     },
     schema::{coerce_text_argument, parse_hermes_json_envelope},
@@ -53,6 +53,8 @@ enum QwenState {
     InTool {
         plural: bool,
         body: String,
+        close_scanner: JsonCloseTagScanner,
+        name_probe: JsonToolNameProbe,
         logical_call_id: Option<LogicalCallId>,
     },
 }
@@ -139,6 +141,7 @@ impl QwenScanner {
         while !self.buf.is_empty() {
             match &mut self.state {
                 QwenState::Outside => {
+                    ctx.record_scanned(self.buf.len());
                     let tags = if ctx.parse_thinking() {
                         OUTSIDE_TAGS_WITH_THINK
                     } else {
@@ -157,6 +160,8 @@ impl QwenScanner {
                                 self.state = QwenState::InTool {
                                     plural: true,
                                     body: String::new(),
+                                    close_scanner: JsonCloseTagScanner::plain(),
+                                    name_probe: JsonToolNameProbe::new(),
                                     logical_call_id: None,
                                 };
                             }
@@ -164,6 +169,8 @@ impl QwenScanner {
                                 self.state = QwenState::InTool {
                                     plural: false,
                                     body: String::new(),
+                                    close_scanner: JsonCloseTagScanner::json_or_plain(),
+                                    name_probe: JsonToolNameProbe::new(),
                                     logical_call_id: None,
                                 };
                             }
@@ -207,6 +214,7 @@ impl QwenScanner {
                     }
                 }
                 QwenState::InThinking => {
+                    ctx.record_scanned(self.buf.len());
                     if let Some(close_at) = self.buf.find(THINK_CLOSE) {
                         if close_at > 0 {
                             let thought = drain_prefix(&mut self.buf, close_at);
@@ -241,6 +249,8 @@ impl QwenScanner {
                 QwenState::InTool {
                     plural,
                     body,
+                    close_scanner,
+                    name_probe,
                     logical_call_id,
                 } => {
                     let is_plural = *plural;
@@ -249,52 +259,53 @@ impl QwenScanner {
                     } else {
                         SINGULAR_CLOSE
                     };
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{body}{incoming}");
-                    let close_found = if is_plural {
-                        combined.find(close_tag)
-                    } else {
-                        find_json_safe_close_tag(&combined, close_tag)
-                    };
-
-                    if let Some(close_rel) = close_found {
-                        let body_slice = combined.get(..close_rel).unwrap_or_default();
-                        ensure_buffer_within(
-                            body_slice.len(),
-                            ctx.max_tool_body_bytes(),
-                            DialectKind::Qwen,
-                            "tool_body",
-                        )?;
-                        let after_close = close_rel
-                            .checked_add(close_tag.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
-                        let existing_id = *logical_call_id;
-                        parse_qwen_section(is_plural, body_slice, existing_id, ctx, events)?;
-                        self.state = QwenState::Outside;
-                        self.buf = after_close;
-                    } else {
-                        checked_push_bounded(
-                            body,
-                            &incoming,
-                            ctx.max_tool_body_bytes(),
-                            DialectKind::Qwen,
-                            "tool_body",
-                        )?;
-                        if !is_plural && logical_call_id.is_none() {
-                            if let Some(raw_name) = parse_complete_json_tool_name(body) {
-                                let validated = ctx.validate_tool_name(&raw_name)?;
-                                let new_id = ctx.allocate_call_id()?;
-                                *logical_call_id = Some(new_id);
-                                events.push(DialectScanEvent::ToolCallStarted {
-                                    logical_call_id: new_id,
-                                    provider_call_id: None,
-                                    tool_name: validated,
-                                });
-                            }
+                    match close_scanner.scan(&self.buf, &[close_tag], is_final, ctx) {
+                        ScanStep::Found { index, token } => {
+                            push_prefix_bounded(
+                                &mut self.buf,
+                                index,
+                                body,
+                                ctx.max_tool_body_bytes(),
+                                DialectKind::Qwen,
+                                "tool_body",
+                                ctx,
+                            )?;
+                            drop_prefix(&mut self.buf, token.len());
+                            let existing_id = *logical_call_id;
+                            parse_qwen_section(is_plural, body, existing_id, ctx, events)?;
+                            self.state = QwenState::Outside;
                         }
-                        break;
+                        ScanStep::Commit { commit_len } => {
+                            let prev_len = body.len();
+                            push_prefix_bounded(
+                                &mut self.buf,
+                                commit_len,
+                                body,
+                                ctx.max_tool_body_bytes(),
+                                DialectKind::Qwen,
+                                "tool_body",
+                                ctx,
+                            )?;
+                            if !is_plural && logical_call_id.is_none() && body.len() > prev_len {
+                                if let Some(raw_name) = name_probe.advance(body, prev_len, ctx) {
+                                    let validated = ctx.validate_tool_name(&raw_name)?;
+                                    let new_id = ctx.allocate_call_id()?;
+                                    *logical_call_id = Some(new_id);
+                                    events.push(DialectScanEvent::ToolCallStarted {
+                                        logical_call_id: new_id,
+                                        provider_call_id: None,
+                                        tool_name: validated,
+                                    });
+                                }
+                            }
+                            ensure_buffer_within(
+                                self.buf.len(),
+                                ctx.max_lookahead_bytes(),
+                                DialectKind::Qwen,
+                                "lookahead",
+                            )?;
+                            break;
+                        }
                     }
                 }
             }
@@ -352,6 +363,7 @@ fn parse_qwen_section(
             arguments_json: parsed.arguments,
         };
         let raw_block = format!("{SINGULAR_OPEN}{section}{SINGULAR_CLOSE}");
+        ctx.record_copied(raw_block.len());
         ctx.record_completed_call(spec, raw_block, events);
         return Ok(());
     }
@@ -459,6 +471,7 @@ fn parse_qwen_function_blocks(
             arguments_json: Value::Object(arguments),
         };
         let raw_block = format!("{FUNCTION_PREFIX}{raw_name}>{inner_body}{close_tag}");
+        ctx.record_copied(raw_block.len());
         ctx.record_completed_call(spec, raw_block, events);
         count = count
             .checked_add(1)
@@ -601,6 +614,7 @@ fn parse_qwen_self_closing_elements(
             arguments_json: Value::Object(arguments),
         };
         let raw_block = format!("<{element_body}/>");
+        ctx.record_copied(raw_block.len());
         ctx.record_completed_call(spec, raw_block, events);
         count = count
             .checked_add(1)

@@ -8,9 +8,10 @@ use crate::{
     error::DialectError,
     scanner::{
         DialectScanEvent, ScannerContext,
+        incremental::{JsonCloseTagScanner, ScanStep},
         util::{
-            checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
-            find_earliest_token, partial_suffix_overlap_any,
+            drain_prefix, drop_prefix, ensure_buffer_within, find_earliest_token,
+            partial_suffix_overlap, partial_suffix_overlap_any, push_prefix_bounded,
         },
     },
     schema::parse_strict_arguments_object,
@@ -59,6 +60,7 @@ enum HarmonyBodyMode {
         tool_name: String,
         raw_prefix: String,
         args_buf: String,
+        close_scanner: JsonCloseTagScanner,
     },
 }
 
@@ -194,6 +196,7 @@ impl HarmonyScanner {
             let current = std::mem::replace(&mut self.state, HarmonyState::Outside);
             match current {
                 HarmonyState::Outside => {
+                    ctx.record_scanned(self.buf.len());
                     if let Some((found_at, token)) = find_earliest_token(&self.buf, ALL_TOKENS) {
                         if found_at > 0 {
                             let text = drain_prefix(&mut self.buf, found_at);
@@ -252,37 +255,48 @@ impl HarmonyScanner {
                     started_with_channel,
                     mut header_buf,
                 } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{header_buf}{incoming}");
-                    if let Some(msg_at) = combined.find(HARMONY_MESSAGE) {
-                        let raw_header = combined.get(..msg_at).unwrap_or_default();
-                        ensure_buffer_within(
-                            raw_header.len(),
+                    ctx.record_scanned(self.buf.len());
+                    if let Some(msg_at) = self.buf.find(HARMONY_MESSAGE) {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            msg_at,
+                            &mut header_buf,
                             ctx.max_header_bytes(),
                             DialectKind::Harmony,
                             "header",
+                            ctx,
                         )?;
-                        let after_msg = msg_at
-                            .checked_add(HARMONY_MESSAGE.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
-                        let parsed = parse_harmony_header(raw_header, started_with_channel)?;
+                        drop_prefix(&mut self.buf, HARMONY_MESSAGE.len());
+                        let parsed = parse_harmony_header(&header_buf, started_with_channel)?;
                         let raw_prefix = if started_with_channel {
-                            format!("{HARMONY_CHANNEL}{raw_header}{HARMONY_MESSAGE}")
+                            format!("{HARMONY_CHANNEL}{header_buf}{HARMONY_MESSAGE}")
                         } else {
-                            format!("{HARMONY_START}{raw_header}{HARMONY_MESSAGE}")
+                            format!("{HARMONY_START}{header_buf}{HARMONY_MESSAGE}")
                         };
+                        ctx.record_copied(raw_prefix.len());
                         let mode = enter_harmony_body(parsed, raw_prefix, ctx, events)?;
                         self.state = HarmonyState::InBody { mode };
-                        self.buf = after_msg;
                     } else {
-                        checked_push_bounded(
+                        let hold = if is_final {
+                            0
+                        } else {
+                            partial_suffix_overlap(&self.buf, HARMONY_MESSAGE)
+                        };
+                        let commit_len = self.buf.len().saturating_sub(hold);
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             &mut header_buf,
-                            &incoming,
                             ctx.max_header_bytes(),
                             DialectKind::Harmony,
                             "header",
+                            ctx,
+                        )?;
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Harmony,
+                            "lookahead",
                         )?;
                         self.state = HarmonyState::InHeader {
                             started_with_channel,
@@ -298,33 +312,30 @@ impl HarmonyScanner {
                             tool_name,
                             raw_prefix,
                             mut args_buf,
+                            mut close_scanner,
                         },
-                } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{args_buf}{incoming}");
-                    if let Some((term_at, token)) = find_harmony_tool_terminator(&combined) {
+                } => match close_scanner.scan(&self.buf, TOOL_TERMINATORS, is_final, ctx) {
+                    ScanStep::Found { index, token } => {
                         if token == HARMONY_START || token == HARMONY_CHANNEL {
                             return Err(DialectError::UnterminatedToolCall {
                                 dialect: DialectKind::Harmony,
                                 detail: "new Harmony header opened before <|call|> closed active tool call",
                             });
                         }
-                        let raw_args = combined.get(..term_at).unwrap_or_default();
-                        ensure_buffer_within(
-                            raw_args.len(),
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            index,
+                            &mut args_buf,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Harmony,
                             "tool_body",
+                            ctx,
                         )?;
-                        let after_term = term_at
-                            .checked_add(token.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
+                        drop_prefix(&mut self.buf, token.len());
                         let arguments = parse_strict_arguments_object(
                             DialectKind::Harmony,
                             &tool_name,
-                            raw_args,
+                            &args_buf,
                             ctx.json_limits(),
                         )?;
                         let spec = ToolCallSpec {
@@ -335,17 +346,26 @@ impl HarmonyScanner {
                             tool_name,
                             arguments_json: arguments,
                         };
-                        let raw_block = format!("{raw_prefix}{raw_args}{token}");
+                        let raw_block = format!("{raw_prefix}{args_buf}{token}");
+                        ctx.record_copied(raw_block.len());
                         ctx.record_completed_call(spec, raw_block, events);
                         self.state = HarmonyState::Outside;
-                        self.buf = after_term;
-                    } else {
-                        checked_push_bounded(
+                    }
+                    ScanStep::Commit { commit_len } => {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             &mut args_buf,
-                            &incoming,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Harmony,
                             "tool_body",
+                            ctx,
+                        )?;
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Harmony,
+                            "lookahead",
                         )?;
                         self.state = HarmonyState::InBody {
                             mode: HarmonyBodyMode::Tool {
@@ -353,12 +373,14 @@ impl HarmonyScanner {
                                 tool_name,
                                 raw_prefix,
                                 args_buf,
+                                close_scanner,
                             },
                         };
                         break;
                     }
-                }
+                },
                 HarmonyState::InBody { mode } => {
+                    ctx.record_scanned(self.buf.len());
                     let is_thinking = matches!(mode, HarmonyBodyMode::Thinking);
                     if let Some((found_at, token)) = find_earliest_token(&self.buf, BODY_TOKENS) {
                         if found_at > 0 {
@@ -474,6 +496,7 @@ fn enter_harmony_body(
             tool_name,
             raw_prefix,
             args_buf: String::new(),
+            close_scanner: JsonCloseTagScanner::json_or_plain(),
         });
     }
 
@@ -544,43 +567,4 @@ fn find_recipient(header: &str) -> Result<&str, DialectError> {
         }
     }
     Ok(found.unwrap_or(""))
-}
-
-fn find_harmony_tool_terminator(text: &str) -> Option<(usize, &'static str)> {
-    let trimmed = text.trim_start();
-    if !trimmed.starts_with('{') {
-        return find_earliest_token(text, TOOL_TERMINATORS);
-    }
-
-    let leading_ws = text.len().checked_sub(trimmed.len())?;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut cursor = leading_ws;
-
-    while let Some(rest) = text.get(cursor..) {
-        if rest.is_empty() {
-            break;
-        }
-        if !in_string {
-            for &token in TOOL_TERMINATORS {
-                if rest.starts_with(token) {
-                    return Some((cursor, token));
-                }
-            }
-        }
-        let ch = rest.chars().next()?;
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else if ch == '"' {
-            in_string = true;
-        }
-        cursor = cursor.checked_add(ch.len_utf8())?;
-    }
-    None
 }

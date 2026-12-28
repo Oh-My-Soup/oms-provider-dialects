@@ -7,10 +7,10 @@ use crate::{
     error::DialectError,
     scanner::{
         DialectScanEvent, ScannerContext,
+        incremental::{JsonCloseTagScanner, JsonToolNameProbe, ScanStep},
         util::{
-            checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
-            find_earliest_token, find_json_safe_close_tag, parse_complete_json_tool_name,
-            partial_suffix_overlap, partial_suffix_overlap_any,
+            drain_prefix, drop_prefix, ensure_buffer_within, find_earliest_token,
+            partial_suffix_overlap, partial_suffix_overlap_any, push_prefix_bounded,
         },
     },
     schema::parse_hermes_json_envelope,
@@ -31,8 +31,9 @@ enum HermesState {
     InThinking,
     InTool {
         body: String,
+        close_scanner: JsonCloseTagScanner,
+        name_probe: JsonToolNameProbe,
         logical_call_id: Option<LogicalCallId>,
-        tool_name: Option<String>,
     },
 }
 
@@ -114,6 +115,7 @@ impl HermesScanner {
         while !self.buf.is_empty() {
             match &mut self.state {
                 HermesState::Outside => {
+                    ctx.record_scanned(self.buf.len());
                     let tags = if ctx.parse_thinking() {
                         OUTSIDE_TAGS_WITH_THINK
                     } else {
@@ -131,8 +133,9 @@ impl HermesScanner {
                             TOOL_OPEN => {
                                 self.state = HermesState::InTool {
                                     body: String::new(),
+                                    close_scanner: JsonCloseTagScanner::json_or_plain(),
+                                    name_probe: JsonToolNameProbe::new(),
                                     logical_call_id: None,
-                                    tool_name: None,
                                 };
                             }
                             THINK_OPEN => {
@@ -175,6 +178,7 @@ impl HermesScanner {
                     }
                 }
                 HermesState::InThinking => {
+                    ctx.record_scanned(self.buf.len());
                     if let Some(close_at) = self.buf.find(THINK_CLOSE) {
                         if close_at > 0 {
                             let thought = drain_prefix(&mut self.buf, close_at);
@@ -208,29 +212,24 @@ impl HermesScanner {
                 }
                 HermesState::InTool {
                     body,
+                    close_scanner,
+                    name_probe,
                     logical_call_id,
-                    tool_name,
-                } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    if let Some(close_rel) =
-                        find_json_safe_close_tag(&format!("{body}{incoming}"), TOOL_CLOSE)
-                    {
-                        let full = format!("{body}{incoming}");
-                        let body_slice = full.get(..close_rel).unwrap_or_default();
-                        ensure_buffer_within(
-                            body_slice.len(),
+                } => match close_scanner.scan(&self.buf, &[TOOL_CLOSE], is_final, ctx) {
+                    ScanStep::Found { index, token } => {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            index,
+                            body,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Hermes,
                             "tool_body",
+                            ctx,
                         )?;
-                        let after_close = close_rel
-                            .checked_add(TOOL_CLOSE.len())
-                            .and_then(|offset| full.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
+                        drop_prefix(&mut self.buf, token.len());
                         let parsed = parse_hermes_json_envelope(
                             DialectKind::Hermes,
-                            body_slice,
+                            body,
                             ctx.hints(),
                             ctx.enforce_known_tools(),
                             ctx.json_limits(),
@@ -261,24 +260,27 @@ impl HermesScanner {
                             tool_name: parsed.tool_name,
                             arguments_json: parsed.arguments,
                         };
-                        let raw_block = format!("{TOOL_OPEN}{body_slice}{TOOL_CLOSE}");
+                        let raw_block = format!("{TOOL_OPEN}{body}{TOOL_CLOSE}");
+                        ctx.record_copied(raw_block.len());
                         ctx.record_completed_call(spec, raw_block, events);
                         self.state = HermesState::Outside;
-                        self.buf = after_close;
-                    } else {
-                        checked_push_bounded(
+                    }
+                    ScanStep::Commit { commit_len } => {
+                        let prev_len = body.len();
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             body,
-                            &incoming,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Hermes,
                             "tool_body",
+                            ctx,
                         )?;
-                        if logical_call_id.is_none() {
-                            if let Some(raw_name) = parse_complete_json_tool_name(body) {
+                        if logical_call_id.is_none() && body.len() > prev_len {
+                            if let Some(raw_name) = name_probe.advance(body, prev_len, ctx) {
                                 let validated = ctx.validate_tool_name(&raw_name)?;
                                 let new_id = ctx.allocate_call_id()?;
                                 *logical_call_id = Some(new_id);
-                                *tool_name = Some(validated.clone());
                                 events.push(DialectScanEvent::ToolCallStarted {
                                     logical_call_id: new_id,
                                     provider_call_id: None,
@@ -286,9 +288,15 @@ impl HermesScanner {
                                 });
                             }
                         }
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Hermes,
+                            "lookahead",
+                        )?;
                         break;
                     }
-                }
+                },
             }
         }
         Ok(())

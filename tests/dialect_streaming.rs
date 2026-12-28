@@ -933,3 +933,176 @@ async fn provider_adapter_validates_native_fallback_batch_fail_closed() {
         Err(SdkError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn all_six_dialects_stream_large_bodies_one_byte_at_a_time_with_exact_results() {
+    let tools = sample_tools();
+    let unit = "héllo_🦀_0123456789_";
+    let large_text = unit.repeat(2_500); // ~55 KiB UTF-8 payload
+
+    // 1. Hermes JSON with embedded close tag & escaped quotes inside string.
+    let hermes_raw = format!("{large_text}\"</tool_call>\\end");
+    let hermes_json_val = serde_json::to_string(&hermes_raw).unwrap();
+    let hermes_payload = format!(
+        "<tool_call>{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"a.rs\",\"raw_code\":{hermes_json_val}}}}}</tool_call>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Hermes, &hermes_payload, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "read_file");
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "a.rs", "raw_code": hermes_raw })
+    );
+
+    // 2. DeepSeek native with embedded re-spelled close token inside JSON string.
+    let ds_raw = format!("{large_text}<｜tool_call_end｜>\\trailing");
+    let ds_json_val = serde_json::to_string(&ds_raw).unwrap();
+    let ds_native = format!(
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>read_file<｜tool▁sep｜>{{\"path\":\"b.rs\",\"raw_code\":{ds_json_val}}}<｜tool_call_end｜><｜tool▁calls▁end｜>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::DeepSeek, &ds_native, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "b.rs", "raw_code": ds_raw })
+    );
+
+    // 3. DeepSeek native legacy with embedded triple backticks + re-spelled close token.
+    let ds_legacy_raw = format!("{large_text}```<｜tool_call_end｜>```");
+    let ds_legacy_json_val = serde_json::to_string(&ds_legacy_raw).unwrap();
+    let ds_legacy = format!(
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>read_file\n```json\n{{\"path\":\"c.rs\",\"raw_code\":{ds_legacy_json_val}}}\n```<｜tool_call_end｜><｜tool▁calls▁end｜>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::DeepSeek, &ds_legacy, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "c.rs", "raw_code": ds_legacy_raw })
+    );
+
+    // 4. DeepSeek DSML large string parameter.
+    let ds_dsml = format!(
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read_file\"><｜DSML｜parameter name=\"path\" string=\"true\">d.rs</｜DSML｜parameter><｜DSML｜parameter name=\"raw_code\" string=\"true\">{large_text}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::DeepSeek, &ds_dsml, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "d.rs", "raw_code": large_text })
+    );
+
+    // 5. Qwen JSON, XML function, and plural XML.
+    let qwen_json = format!(
+        "<tool_call>{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"e.rs\",\"raw_code\":{hermes_json_val}}}}}</tool_call>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Qwen, &qwen_json, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "e.rs", "raw_code": hermes_raw })
+    );
+
+    let qwen_fn = format!(
+        "<tool_call><function=read_file><parameter=path>f.rs</parameter><parameter=raw_code>{large_text}</parameter></function></tool_call>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Qwen, &qwen_fn, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "f.rs", "raw_code": large_text })
+    );
+
+    let qwen_plural =
+        format!("<tool_calls><read_file path=\"g.rs\" raw_code=\"{large_text}\" /></tool_calls>");
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Qwen, &qwen_plural, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "g.rs", "raw_code": large_text })
+    );
+
+    // 6. Kimi JSON args with embedded <|tool_call_end|> inside string.
+    let kimi_raw = format!("{large_text}<|tool_call_end|>\\\"done");
+    let kimi_json_val = serde_json::to_string(&kimi_raw).unwrap();
+    let kimi_payload = format!(
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{{\"path\":\"h.rs\",\"raw_code\":{kimi_json_val}}}<|tool_call_end|><|tool_calls_section_end|>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Kimi, &kimi_payload, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "h.rs", "raw_code": kimi_raw })
+    );
+
+    // 7. GLM large streaming value.
+    let glm_payload = format!(
+        "<tool_call>read_file\n<arg_key>path</arg_key><arg_value>i.rs</arg_value><arg_key>raw_code</arg_key><arg_value>{large_text}</arg_value></tool_call>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Glm, &glm_payload, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "i.rs", "raw_code": large_text })
+    );
+
+    // 8. Harmony JSON args with embedded <|call|> and <|start|> inside string.
+    let har_raw = format!("{large_text}<|call|><|start|>\\\"end");
+    let har_json_val = serde_json::to_string(&har_raw).unwrap();
+    let har_payload = format!(
+        "<|start|>assistant<|channel|>commentary to=functions.read_file<|message|>{{\"path\":\"j.rs\",\"raw_code\":{har_json_val}}}<|call|>"
+    );
+    let (_, _, calls, _) = scan_with_byte_chunks(DialectKind::Harmony, &har_payload, 1, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "j.rs", "raw_code": har_raw })
+    );
+}
+
+#[test]
+fn exact_body_and_header_caps_and_escaped_quotes_succeed_on_one_byte_chunks() {
+    // 1. Escaped backslash immediately before closing quote (`\\"`) followed immediately by close tag.
+    let hermes_escaped = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"C:\\\\\",\"raw_code\":\"a\\\"</tool_call>\\\\\"}}</tool_call>";
+    let (_, _, calls, _) =
+        scan_with_byte_chunks(DialectKind::Hermes, hermes_escaped, 1, &sample_tools());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].arguments_json,
+        json!({ "path": "C:\\", "raw_code": "a\"</tool_call>\\" })
+    );
+
+    // 2. Tool body exactly equal to max_tool_body_bytes succeeds even when close tag arrives 1 byte at a time.
+    let exact_body = "{\"name\":\"ping\",\"arguments\":{}}";
+    let cfg = ScannerConfig::new().with_max_tool_body_bytes(exact_body.len());
+    let payload = format!("<tool_call>{exact_body}</tool_call>");
+    let mut scanner = DialectStreamScanner::new(DialectKind::Hermes, cfg).unwrap();
+    for byte in payload.as_bytes() {
+        let _ = scanner.feed_bytes(std::slice::from_ref(byte)).unwrap();
+    }
+    let _ = scanner.finish().unwrap();
+    assert_eq!(scanner.completed_calls().len(), 1);
+    assert_eq!(scanner.completed_calls()[0].tool_name, "ping");
+
+    // 3. Header exactly equal to max_header_bytes succeeds on 1-byte chunks for Kimi and Harmony.
+    let kimi_header = "functions.ping:0";
+    let kimi_cfg = ScannerConfig::new().with_max_header_bytes(kimi_header.len());
+    let kimi_payload = format!(
+        "<|tool_calls_section_begin|><|tool_call_begin|>{kimi_header}<|tool_call_argument_begin|>{{}}<|tool_call_end|><|tool_calls_section_end|>"
+    );
+    let mut kimi_scanner = DialectStreamScanner::new(DialectKind::Kimi, kimi_cfg).unwrap();
+    for byte in kimi_payload.as_bytes() {
+        let _ = kimi_scanner.feed_bytes(std::slice::from_ref(byte)).unwrap();
+    }
+    let _ = kimi_scanner.finish().unwrap();
+    assert_eq!(kimi_scanner.completed_calls().len(), 1);
+
+    let har_header = "assistant<|channel|>commentary to=functions.ping";
+    let har_cfg = ScannerConfig::new().with_max_header_bytes(har_header.len());
+    let har_payload = format!("<|start|>{har_header}<|message|>{{}}<|call|>");
+    let mut har_scanner = DialectStreamScanner::new(DialectKind::Harmony, har_cfg).unwrap();
+    for byte in har_payload.as_bytes() {
+        let _ = har_scanner.feed_bytes(std::slice::from_ref(byte)).unwrap();
+    }
+    let _ = har_scanner.finish().unwrap();
+    assert_eq!(har_scanner.completed_calls().len(), 1);
+}

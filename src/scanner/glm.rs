@@ -12,6 +12,7 @@ use crate::{
         util::{
             checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
             find_earliest_token, partial_suffix_overlap, partial_suffix_overlap_any,
+            push_prefix_bounded,
         },
     },
     schema::coerce_text_argument,
@@ -185,6 +186,7 @@ impl GlmScanner {
             let current = std::mem::replace(&mut self.state, GlmState::Outside);
             match current {
                 GlmState::Outside => {
+                    ctx.record_scanned(self.buf.len());
                     let tags = if ctx.parse_thinking() {
                         OUTSIDE_TAGS_WITH_THINK
                     } else {
@@ -250,6 +252,7 @@ impl GlmScanner {
                     }
                 }
                 GlmState::InThinking => {
+                    ctx.record_scanned(self.buf.len());
                     if let Some(close_at) = self.buf.find(THINK_CLOSE) {
                         if close_at > 0 {
                             let thought = drain_prefix(&mut self.buf, close_at);
@@ -283,23 +286,20 @@ impl GlmScanner {
                     }
                 }
                 GlmState::InName { mut name_buf } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{name_buf}{incoming}");
-                    if let Some((delim_at, delim)) = find_earliest_token(&combined, NAME_DELIMITERS)
+                    ctx.record_scanned(self.buf.len());
+                    if let Some((delim_at, delim)) = find_earliest_token(&self.buf, NAME_DELIMITERS)
                     {
-                        let raw_name = combined.get(..delim_at).unwrap_or_default();
-                        ensure_buffer_within(
-                            raw_name.len(),
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            delim_at,
+                            &mut name_buf,
                             ctx.max_header_bytes(),
                             DialectKind::Glm,
                             "header",
+                            ctx,
                         )?;
-                        let after_delim = delim_at
-                            .checked_add(delim.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
-                        let tool_name = ctx.validate_tool_name(raw_name)?;
+                        drop_prefix(&mut self.buf, delim.len());
+                        let tool_name = ctx.validate_tool_name(&name_buf)?;
                         let logical_call_id = ctx.allocate_call_id()?;
                         events.push(DialectScanEvent::ToolCallStarted {
                             logical_call_id,
@@ -316,7 +316,7 @@ impl GlmScanner {
                         )?;
                         checked_push_bounded(
                             &mut raw_block,
-                            raw_name,
+                            &name_buf,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Glm,
                             "tool_body",
@@ -328,13 +328,13 @@ impl GlmScanner {
                             DialectKind::Glm,
                             "tool_body",
                         )?;
+                        ctx.record_copied(raw_block.len());
                         let call = OpenGlmCall {
                             logical_call_id,
                             tool_name,
                             arguments: Map::new(),
                             raw_block,
                         };
-                        self.buf = after_delim;
                         match delim {
                             "\n" => {
                                 self.state = GlmState::InBody { call };
@@ -354,12 +354,26 @@ impl GlmScanner {
                             }
                         }
                     } else {
-                        checked_push_bounded(
+                        let hold = if is_final {
+                            0
+                        } else {
+                            partial_suffix_overlap_any(&self.buf, NAME_DELIMITERS)
+                        };
+                        let commit_len = self.buf.len().saturating_sub(hold);
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             &mut name_buf,
-                            &incoming,
                             ctx.max_header_bytes(),
                             DialectKind::Glm,
                             "header",
+                            ctx,
+                        )?;
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Glm,
+                            "lookahead",
                         )?;
                         self.state = GlmState::InName { name_buf };
                         break;
@@ -433,22 +447,19 @@ impl GlmScanner {
                     mut call,
                     mut key_buf,
                 } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{key_buf}{incoming}");
-                    if let Some(close_at) = combined.find(ARG_KEY_CLOSE) {
-                        let raw_key = combined.get(..close_at).unwrap_or_default();
-                        ensure_buffer_within(
-                            raw_key.len(),
+                    ctx.record_scanned(self.buf.len());
+                    if let Some(close_at) = self.buf.find(ARG_KEY_CLOSE) {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            close_at,
+                            &mut key_buf,
                             ctx.max_header_bytes(),
                             DialectKind::Glm,
                             "header",
+                            ctx,
                         )?;
-                        let after_close = close_at
-                            .checked_add(ARG_KEY_CLOSE.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
-                        let trimmed_key = raw_key.trim();
+                        drop_prefix(&mut self.buf, ARG_KEY_CLOSE.len());
+                        let trimmed_key = key_buf.trim();
                         if trimmed_key.is_empty() {
                             return Err(DialectError::MalformedToolCall {
                                 dialect: DialectKind::Glm,
@@ -479,7 +490,7 @@ impl GlmScanner {
                         }
                         checked_push_bounded(
                             &mut call.raw_block,
-                            raw_key,
+                            &key_buf,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Glm,
                             "tool_body",
@@ -491,18 +502,32 @@ impl GlmScanner {
                             DialectKind::Glm,
                             "tool_body",
                         )?;
-                        self.buf = after_close;
+                        ctx.record_copied(key_buf.len().saturating_add(ARG_KEY_CLOSE.len()));
                         self.state = GlmState::AfterKey {
                             call,
                             key: trimmed_key.to_owned(),
                         };
                     } else {
-                        checked_push_bounded(
+                        let hold = if is_final {
+                            0
+                        } else {
+                            partial_suffix_overlap(&self.buf, ARG_KEY_CLOSE)
+                        };
+                        let commit_len = self.buf.len().saturating_sub(hold);
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             &mut key_buf,
-                            &incoming,
                             ctx.max_header_bytes(),
                             DialectKind::Glm,
                             "header",
+                            ctx,
+                        )?;
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Glm,
+                            "lookahead",
                         )?;
                         self.state = GlmState::InKey { call, key_buf };
                         break;
@@ -563,6 +588,7 @@ impl GlmScanner {
                     key,
                     mut value_buf,
                 } => {
+                    ctx.record_scanned(self.buf.len());
                     if let Some(close_at) = self.buf.find(ARG_VALUE_CLOSE) {
                         if close_at > 0 {
                             let piece = drain_prefix(&mut self.buf, close_at);
@@ -637,7 +663,7 @@ fn stream_glm_value_chunk(
     key: &str,
     value_buf: &mut String,
     piece: &str,
-    ctx: &ScannerContext,
+    ctx: &mut ScannerContext,
     events: &mut Vec<DialectScanEvent>,
 ) -> Result<(), DialectError> {
     if piece.is_empty() {
@@ -657,6 +683,7 @@ fn stream_glm_value_chunk(
         DialectKind::Glm,
         "tool_body",
     )?;
+    ctx.record_copied(piece.len().saturating_mul(2));
     events.push(DialectScanEvent::ToolArgumentDelta {
         logical_call_id: call.logical_call_id,
         tool_name: call.tool_name.clone(),

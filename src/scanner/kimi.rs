@@ -7,10 +7,11 @@ use crate::{
     error::DialectError,
     scanner::{
         DialectScanEvent, ScannerContext,
+        incremental::{JsonCloseTagScanner, ScanStep},
         util::{
-            checked_push_bounded, drain_prefix, drop_prefix, ensure_buffer_within,
-            find_earliest_token, find_json_safe_close_tag, normalize_kimi_function_name,
-            partial_suffix_overlap, partial_suffix_overlap_any,
+            drain_prefix, drop_prefix, ensure_buffer_within, find_earliest_token,
+            normalize_kimi_function_name, partial_suffix_overlap, partial_suffix_overlap_any,
+            push_prefix_bounded,
         },
     },
     schema::parse_strict_arguments_object,
@@ -63,6 +64,7 @@ enum KimiState {
         tool_name: String,
         raw_prefix: String,
         args_buf: String,
+        close_scanner: JsonCloseTagScanner,
     },
 }
 
@@ -160,6 +162,7 @@ impl KimiScanner {
         while !self.buf.is_empty() {
             match &mut self.state {
                 KimiState::Outside => {
+                    ctx.record_scanned(self.buf.len());
                     let tags = if ctx.parse_thinking() {
                         OUTSIDE_TAGS_WITH_THINK
                     } else {
@@ -225,6 +228,7 @@ impl KimiScanner {
                     }
                 }
                 KimiState::InThinking => {
+                    ctx.record_scanned(self.buf.len());
                     if let Some(close_at) = self.buf.find(THINK_CLOSE) {
                         if close_at > 0 {
                             let thought = drain_prefix(&mut self.buf, close_at);
@@ -293,22 +297,19 @@ impl KimiScanner {
                     });
                 }
                 KimiState::InHeader { header } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{header}{incoming}");
-                    if let Some(sep_at) = combined.find(KIMI_ARG_BEGIN) {
-                        let raw_header = combined.get(..sep_at).unwrap_or_default();
-                        ensure_buffer_within(
-                            raw_header.len(),
+                    ctx.record_scanned(self.buf.len());
+                    if let Some(sep_at) = self.buf.find(KIMI_ARG_BEGIN) {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            sep_at,
+                            header,
                             ctx.max_header_bytes(),
                             DialectKind::Kimi,
                             "header",
+                            ctx,
                         )?;
-                        let after_sep = sep_at
-                            .checked_add(KIMI_ARG_BEGIN.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
-                        let trimmed_id = raw_header.trim();
+                        drop_prefix(&mut self.buf, KIMI_ARG_BEGIN.len());
+                        let trimmed_id = header.trim();
                         let logical_call_id = ctx.allocate_call_id()?;
                         let provider_call_id =
                             ctx.register_native_call_id(logical_call_id, trimmed_id)?;
@@ -319,22 +320,37 @@ impl KimiScanner {
                             provider_call_id: Some(provider_call_id.clone()),
                             tool_name: tool_name.clone(),
                         });
-                        let raw_prefix = format!("{KIMI_CALL_BEGIN}{raw_header}{KIMI_ARG_BEGIN}");
+                        let raw_prefix = format!("{KIMI_CALL_BEGIN}{header}{KIMI_ARG_BEGIN}");
+                        ctx.record_copied(raw_prefix.len());
                         self.state = KimiState::InArgs {
                             logical_call_id,
                             provider_call_id,
                             tool_name,
                             raw_prefix,
                             args_buf: String::new(),
+                            close_scanner: JsonCloseTagScanner::json_or_plain(),
                         };
-                        self.buf = after_sep;
                     } else {
-                        checked_push_bounded(
+                        let hold = if is_final {
+                            0
+                        } else {
+                            partial_suffix_overlap(&self.buf, KIMI_ARG_BEGIN)
+                        };
+                        let commit_len = self.buf.len().saturating_sub(hold);
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             header,
-                            &incoming,
                             ctx.max_header_bytes(),
                             DialectKind::Kimi,
                             "header",
+                            ctx,
+                        )?;
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Kimi,
+                            "lookahead",
                         )?;
                         break;
                     }
@@ -345,26 +361,23 @@ impl KimiScanner {
                     tool_name,
                     raw_prefix,
                     args_buf,
-                } => {
-                    let incoming = std::mem::take(&mut self.buf);
-                    let combined = format!("{args_buf}{incoming}");
-                    if let Some(close_at) = find_json_safe_close_tag(&combined, KIMI_CALL_END) {
-                        let raw_args = combined.get(..close_at).unwrap_or_default();
-                        ensure_buffer_within(
-                            raw_args.len(),
+                    close_scanner,
+                } => match close_scanner.scan(&self.buf, &[KIMI_CALL_END], is_final, ctx) {
+                    ScanStep::Found { index, token } => {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            index,
+                            args_buf,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Kimi,
                             "tool_body",
+                            ctx,
                         )?;
-                        let after_close = close_at
-                            .checked_add(KIMI_CALL_END.len())
-                            .and_then(|offset| combined.get(offset..))
-                            .unwrap_or_default()
-                            .to_owned();
+                        drop_prefix(&mut self.buf, token.len());
                         let arguments = parse_strict_arguments_object(
                             DialectKind::Kimi,
                             tool_name,
-                            raw_args,
+                            args_buf,
                             ctx.json_limits(),
                         )?;
                         let spec = ToolCallSpec {
@@ -375,21 +388,30 @@ impl KimiScanner {
                             tool_name: tool_name.clone(),
                             arguments_json: arguments,
                         };
-                        let raw_block = format!("{raw_prefix}{raw_args}{KIMI_CALL_END}");
+                        let raw_block = format!("{raw_prefix}{args_buf}{KIMI_CALL_END}");
+                        ctx.record_copied(raw_block.len());
                         ctx.record_completed_call(spec, raw_block, events);
                         self.state = KimiState::InSection;
-                        self.buf = after_close;
-                    } else {
-                        checked_push_bounded(
+                    }
+                    ScanStep::Commit { commit_len } => {
+                        push_prefix_bounded(
+                            &mut self.buf,
+                            commit_len,
                             args_buf,
-                            &incoming,
                             ctx.max_tool_body_bytes(),
                             DialectKind::Kimi,
                             "tool_body",
+                            ctx,
+                        )?;
+                        ensure_buffer_within(
+                            self.buf.len(),
+                            ctx.max_lookahead_bytes(),
+                            DialectKind::Kimi,
+                            "lookahead",
                         )?;
                         break;
                     }
-                }
+                },
             }
         }
         Ok(())

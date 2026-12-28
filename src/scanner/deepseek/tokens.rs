@@ -4,7 +4,7 @@
 use crate::{
     dialect::DialectKind,
     error::DialectError,
-    scanner::util::{find_earliest_token, is_open_json_prefix},
+    scanner::{incremental::IncrementalJsonDepthTracker, util::find_earliest_token},
 };
 
 pub(crate) const DEEPSEEK_TOOL_CALLS_BEGIN: &str = "<｜tool▁calls▁begin｜>";
@@ -333,6 +333,8 @@ pub(super) fn find_earliest_outside_token(
     });
 
     let mut search_from: usize = 0;
+    let mut tracker = base_code;
+    let mut tracked_pos: usize = 0;
     let mut template_candidate: Option<TemplateMatch> = None;
     while let Some(found) = find_any_template_token(buf, search_from) {
         if let Some(ref lit) = literal {
@@ -345,8 +347,10 @@ pub(super) fn find_earliest_outside_token(
             .unwrap_or_default();
         let is_respelled = raw_slice != found.canonical;
         if is_respelled {
-            let mut tracker = base_code;
-            tracker.advance(buf.get(..found.index).unwrap_or_default());
+            if found.index > tracked_pos {
+                tracker.advance(buf.get(tracked_pos..found.index).unwrap_or_default());
+                tracked_pos = found.index;
+            }
             if tracker.is_in_code() {
                 search_from = found.index.saturating_add(found.raw_len);
                 continue;
@@ -370,25 +374,34 @@ pub(super) fn find_earliest_outside_token(
     }
 }
 
-pub(super) fn find_native_args_terminator(text: &str, legacy: bool) -> Option<TemplateMatch> {
+pub(super) fn find_native_args_terminator_incremental(
+    buf: &str,
+    legacy: bool,
+    base_tracker: IncrementalJsonDepthTracker,
+) -> Option<TemplateMatch> {
+    let mut probe = base_tracker;
+    let mut probe_pos: usize = 0;
     let mut search_from: usize = 0;
-    while let Some(candidate) = find_template_token(text, &[DEEPSEEK_TOOL_CALL_END], search_from) {
-        let raw_slice = text
-            .get(candidate.index..candidate.index.saturating_add(candidate.raw_len))
-            .unwrap_or_default();
+
+    while let Some(candidate) = find_template_token(buf, &[DEEPSEEK_TOOL_CALL_END], search_from) {
+        let end_pos = candidate.index.saturating_add(candidate.raw_len);
+        let raw_slice = buf.get(candidate.index..end_pos).unwrap_or_default();
         if raw_slice == DEEPSEEK_TOOL_CALL_END {
             return Some(candidate);
         }
-        let mut prefix = text.get(..candidate.index).unwrap_or_default();
-        if legacy {
-            if let Some(fence_pos) = prefix.rfind(CODE_FENCE) {
-                prefix = prefix.get(..fence_pos).unwrap_or(prefix);
-            }
+        if candidate.index > probe_pos {
+            probe.advance(
+                buf.get(probe_pos..candidate.index).unwrap_or_default(),
+                legacy,
+            );
+            probe_pos = candidate.index;
         }
-        if prefix.trim().is_empty() || !is_open_json_prefix(prefix) {
+        if !probe.is_open(legacy) {
             return Some(candidate);
         }
-        search_from = candidate.index.saturating_add(candidate.raw_len);
+        probe.advance(buf.get(probe_pos..end_pos).unwrap_or_default(), legacy);
+        probe_pos = end_pos;
+        search_from = end_pos;
     }
     None
 }
